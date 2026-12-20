@@ -1,85 +1,55 @@
 'use strict';
-/* Poggio - front-end.
-   MOCK=true  -> tudo funciona sem backend (login simulado, só no navegador).
-   MOCK=false -> usa a API do backend (/api/...). */
-const MOCK = false;
+/* Poggio - front-end conectado à API (/api). Funciona offline: as alterações entram numa fila
+   e são enviadas quando houver conexão e login. */
 
 const $ = s => document.querySelector(s);
-const wait = ms => new Promise(r => setTimeout(r, ms));
 const LS = {
   get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set: (k, v) => localStorage.setItem(k, JSON.stringify(v))
 };
 let notes = LS.get('poggio.notes', []);
-let queue = LS.get('poggio.queue', []);   // fila de operações pendentes de envio
+let queue = LS.get('poggio.queue', []);   // operações pendentes de envio
+let tags = LS.get('poggio.tags', []);     // etiquetas (cache para uso offline)
+let since = LS.get('poggio.since', 0);    // instante do servidor na última sincronização
 let user = LS.get('poggio.user', null);
-let cur = null, syncing = false, timer;
-
-/* ---------- Conversão front <-> backend ---------- */
-const toServer = n => ({
-  id: n.id,
-  titulo: n.title,
-  conteudo: n.body,
-  criadaEm: new Date(n.created).toISOString(),
-  atualizadaEm: new Date(n.updated).toISOString()
-});
-const fromServer = n => ({
-  id: n.id,
-  title: n.titulo,
-  body: n.conteudo,
-  created: Date.parse(n.criadaEm),
-  updated: Date.parse(n.atualizadaEm)
-});
+let filtro = null, cur = null, syncing = false, timer;
+const persist = () => {
+  LS.set('poggio.notes', notes); LS.set('poggio.queue', queue);
+  LS.set('poggio.tags', tags); LS.set('poggio.since', since);
+};
 
 /* ---------- API ---------- */
+async function http(method, url, body) {
+  let r;
+  try {
+    r = await fetch('/api' + url, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(user ? { Authorization: 'Bearer ' + user.token } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+  } catch { const e = Error('Sem conexão com o servidor.'); e.offline = true; throw e; }
+  if (r.status === 204) return null;
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = Error(d.message || 'Erro inesperado.'); e.status = r.status; throw e; }
+  return d;
+}
 const api = {
-  async auth(kind, data) {
-    if (MOCK) {
-      await wait(400);
-      const users = LS.get('poggio.users', {});
-      if (kind === 'signup') {
-        if (users[data.email]) throw Error('Este e-mail já está cadastrado.');
-        users[data.email] = { name: data.name, password: data.password };
-        LS.set('poggio.users', users);
-        return { name: data.name, email: data.email, token: 'mock' };
-      }
-      const u = users[data.email];
-      if (!u || u.password !== data.password) throw Error('E-mail ou senha incorretos.');
-      return { name: u.name, email: data.email, token: 'mock' };
-    }
-    const r = await fetch('/api/auth/' + (kind === 'signup' ? 'registro' : 'login'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ nome: data.name, email: data.email, senha: data.password })
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw Error(j.erro || 'Não foi possível concluir.');
-    return { name: j.usuario.nome, email: j.usuario.email, token: j.token };
-  },
-
-  // Envia a fila e devolve { notas, sincronizadoEm } com o que mudou no servidor.
-  async push(ops) {
-    if (MOCK) { await wait(300); return null; }
-    const r = await fetch('/api/notas/sincronizar', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + user.token },
-      body: JSON.stringify({
-        ultimaSincronizacao: LS.get('poggio.lastSync', null),
-        notas: ops.map(o => o.op === 'delete'
-          ? { id: o.id, excluida: true, atualizadaEm: new Date(o.ts).toISOString() }
-          : toServer(o.note))
-      })
-    });
-    if (r.status === 401) { const e = Error('auth'); e.auth = true; throw e; }
-    if (!r.ok) throw Error('sync');
-    return r.json();
+  auth: (kind, d) => http('POST', '/auth/' + kind, d),
+  sync: ops => http('POST', '/notes/sync', { ops, since }),
+  tags: {
+    list: () => http('GET', '/tags'),
+    add: d => http('POST', '/tags', d),
+    edit: (id, d) => http('PUT', '/tags/' + id, d),
+    del: id => http('DELETE', '/tags/' + id)
   }
 };
 
 /* ---------- Telas ---------- */
+const SCREENS = ['home', 'login', 'signup', 'editor', 'tags'];
 function show(id) {
-  ['home', 'login', 'signup', 'editor'].forEach(s => { $('#' + s).hidden = s !== id; });
+  SCREENS.forEach(s => { $('#' + s).hidden = s !== id; });
   if (id === 'home') renderHome();
+  if (id === 'tags') renderTags();
   scrollTo(0, 0);
 }
 document.addEventListener('click', e => {
@@ -98,38 +68,48 @@ $('#theme').onclick = () => {
   LS.set('poggio.theme', t); applyTheme(t);
 };
 
-/* ---------- Grade ---------- */
-const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+/* ---------- Grade principal ---------- */
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const tagOf = id => tags.find(t => t.id === id);
+
 function renderHome() {
+  if (filtro && !tagOf(filtro)) filtro = null;
   const q = $('#search').value.trim().toLowerCase();
   const list = notes
+    .filter(n => !filtro || n.etiquetaId === filtro)
     .filter(n => !q || (n.title + ' ' + n.body.replace(/<[^>]+>/g, ' ')).toLowerCase().includes(q))
     .sort((a, b) => b.updated - a.updated);
-  $('#grid').innerHTML = list.map(n => `
-    <article class="note" tabindex="0" data-id="${n.id}">
+  $('#grid').innerHTML = list.map(n => {
+    const t = tagOf(n.etiquetaId);
+    return `<article class="note" tabindex="0" data-id="${n.id}">
       ${n.title ? `<h3>${esc(n.title)}</h3>` : ''}
       <div class="txt">${n.body}</div>
+      ${t ? `<span class="chip"><i style="background:${esc(t.cor)}"></i>${esc(t.nome)}</span>` : ''}
       <time>${new Date(n.updated).toLocaleDateString('pt-BR', { day: 'numeric', month: 'short' })}</time>
-    </article>`).join('');
-  $('#empty').hidden = notes.length > 0;
+    </article>`;
+  }).join('');
+  $('#empty').hidden = list.length > 0;
+  $('#empty').innerHTML = notes.length
+    ? '<h2>Nada encontrado</h2><p>Tente outra busca ou etiqueta.</p>'
+    : '<h2>Nenhuma anotação ainda</h2><p>Toque no botão + para criar a primeira.</p>';
+  $('#filters').hidden = !user;
+  $('#filters').innerHTML =
+    `<button class="chip-btn ${filtro ? '' : 'on'}" data-f="">Todas</button>` +
+    tags.map(t => `<button class="chip-btn ${filtro === t.id ? 'on' : ''}" data-f="${t.id}"><i style="background:${esc(t.cor)}"></i>${esc(t.nome)}</button>`).join('') +
+    `<button class="chip-btn" data-manage>⚙ Etiquetas</button>`;
   $('#account').textContent = user ? 'Sair' : 'Entrar';
   badge();
 }
 $('#search').oninput = renderHome;
+$('#filters').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if ('manage' in b.dataset) return show('tags');
+  filtro = b.dataset.f || null; renderHome();
+};
 $('#grid').addEventListener('click', e => { const c = e.target.closest('.note'); if (c) openEditor(c.dataset.id); });
 $('#grid').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.click(); });
 $('#fab').onclick = () => openEditor(null);
-
-function logout() {
-  user = null; queue = [];
-  LS.set('poggio.user', null);
-  LS.set('poggio.queue', []);
-  LS.set('poggio.lastSync', null);   // a próxima conta começa a sincronização do zero
-}
-$('#account').onclick = () => {
-  if (!user) return show('login');
-  logout(); renderHome();
-};
+$('#account').onclick = () => user ? logout() : show('login');
 
 /* ---------- Login / cadastro ---------- */
 document.querySelectorAll('.auth form').forEach(f => f.onsubmit = async e => {
@@ -139,21 +119,33 @@ document.querySelectorAll('.auth form').forEach(f => f.onsubmit = async e => {
   try {
     user = await api.auth(f.dataset.kind, Object.fromEntries(new FormData(f)));
     LS.set('poggio.user', user);
-    LS.set('poggio.lastSync', null);
-    // anotações criadas sem conta entram na fila para serem enviadas
-    notes.forEach(n => enqueue({ op: 'upsert', id: n.id, note: n }));
-    f.reset(); show('home'); sync();
+    since = 0;
+    notes.forEach(n => enqueue({ op: 'upsert', id: n.id, note: n })); // notas feitas sem conta sobem agora
+    persist(); f.reset(); show('home'); sync();
   } catch (x) {
-    err.textContent = navigator.onLine ? x.message : 'Sem conexão. Conecte-se à internet para entrar.';
+    err.textContent = x.message;
   } finally { btn.disabled = false; }
 });
+function logout(expired) {
+  if (!expired && queue.length && !confirm('Há alterações ainda não enviadas ao servidor. Sair mesmo assim? Elas serão perdidas.')) return;
+  user = null; notes = []; queue = []; tags = []; since = 0; filtro = null;
+  LS.set('poggio.user', null); persist();
+  show(expired ? 'login' : 'home');
+}
 
 /* ---------- Editor (criar / editar / excluir) ---------- */
-const body = $('#body'), title = $('#title');
+const body = $('#body'), title = $('#title'), tagsel = $('#tagsel');
+function fillTagSelect(sel) {
+  tagsel.hidden = !user;
+  tagsel.innerHTML = '<option value="">Sem etiqueta</option>' +
+    tags.map(t => `<option value="${t.id}">${esc(t.nome)}</option>`).join('');
+  tagsel.value = tagOf(sel) ? sel : '';
+}
 function openEditor(id) {
   cur = notes.find(n => n.id === id) || null;
   title.value = cur ? cur.title : '';
   body.innerHTML = cur ? cur.body : '';
+  fillTagSelect(cur?.etiquetaId);
   $('#del').hidden = !cur; $('#saved').textContent = '';
   show('editor'); (cur ? body : title).focus();
 }
@@ -161,24 +153,25 @@ function save() {
   const html = body.innerHTML === '<br>' ? '' : body.innerHTML;
   if (!title.value.trim() && !body.textContent.trim() && !body.querySelector('.todo')) return;
   if (!cur) { cur = { id: crypto.randomUUID(), created: Date.now() }; notes.push(cur); }
-  Object.assign(cur, { title: title.value.trim(), body: html, updated: Date.now() });
-  LS.set('poggio.notes', notes);
+  Object.assign(cur, { title: title.value.trim(), body: html, updated: Date.now(), etiquetaId: tagsel.value || null });
   enqueue({ op: 'upsert', id: cur.id, note: cur });
+  persist();
   $('#saved').textContent = 'Salvo';
   sync();
 }
 function enqueue(item) {
   if (!user) return;
   queue = queue.filter(q => q.id !== item.id).concat({ ...item, ts: Date.now() });
-  LS.set('poggio.queue', queue);
 }
 const autosave = () => { $('#saved').textContent = ''; clearTimeout(timer); timer = setTimeout(save, 700); };
 body.addEventListener('input', autosave); title.addEventListener('input', autosave);
-$('#back').onclick = () => { clearTimeout(timer); save(); show('home'); };
+tagsel.addEventListener('change', autosave);
+$('#back').onclick = () => { clearTimeout(timer); save(); cur = null; show('home'); };
 $('#del').onclick = () => {
   if (!cur || !confirm('Excluir esta anotação?')) return;
-  notes = notes.filter(n => n.id !== cur.id); LS.set('poggio.notes', notes);
-  enqueue({ op: 'delete', id: cur.id }); clearTimeout(timer); cur = null; show('home'); sync();
+  notes = notes.filter(n => n.id !== cur.id);
+  enqueue({ op: 'delete', id: cur.id }); persist();
+  clearTimeout(timer); cur = null; show('home'); sync();
 };
 
 /* Formatação: botões não roubam o foco/seleção do texto */
@@ -196,52 +189,85 @@ body.addEventListener('click', e => {
   if (box) { box.parentElement.classList.toggle('done'); autosave(); }
 });
 
-/* ---------- Sincronização offline <-> banco ---------- */
+/* ---------- Etiquetas (CRUD, exige login e conexão) ---------- */
+const tagErr = m => { $('#tagerr').textContent = m || ''; };
+function renderTags() {
+  tagErr();
+  $('#taglist').innerHTML = tags.map(t => `
+    <div class="row" data-id="${t.id}">
+      <input type="color" value="${esc(t.cor)}" aria-label="Cor">
+      <input class="nm" value="${esc(t.nome)}" maxlength="40" aria-label="Nome">
+      <button class="icon" data-del aria-label="Excluir etiqueta">🗑</button>
+    </div>`).join('');
+  $('#tagempty').hidden = tags.length > 0;
+}
+const sortTags = () => tags.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+$('#tagsback').onclick = () => show('home');
+$('#tagform').onsubmit = async e => {
+  e.preventDefault(); tagErr();
+  const f = e.target;
+  try {
+    tags.push(await api.tags.add({ nome: f.nome.value, cor: f.cor.value }));
+    sortTags(); persist(); f.nome.value = ''; renderTags();
+  } catch (x) { tagErr(x.message); }
+};
+$('#taglist').addEventListener('change', async e => {
+  const row = e.target.closest('.row'); if (!row) return;
+  const [cor, nome] = row.querySelectorAll('input');
+  try {
+    const i = tags.findIndex(t => t.id === row.dataset.id);
+    tags[i] = await api.tags.edit(row.dataset.id, { nome: nome.value, cor: cor.value });
+    sortTags(); persist(); tagErr();
+  } catch (x) { tagErr(x.message); renderTags(); tagErr(x.message); }
+});
+$('#taglist').addEventListener('click', async e => {
+  if (!e.target.closest('[data-del]')) return;
+  const id = e.target.closest('.row').dataset.id;
+  if (!confirm('Excluir esta etiqueta? As anotações continuam, apenas sem etiqueta.')) return;
+  try {
+    await api.tags.del(id);
+    tags = tags.filter(t => t.id !== id);
+    notes.forEach(n => { if (n.etiquetaId === id) n.etiquetaId = null; });
+    if (filtro === id) filtro = null;
+    persist(); renderTags();
+  } catch (x) { tagErr(x.message); }
+});
+
+/* ---------- Sincronização (envia a fila e baixa mudanças de outros aparelhos) ---------- */
 function badge() {
-  const p = $('#sync');
-  p.hidden = !user;
-  p.textContent = !navigator.onLine ? `Offline${queue.length ? ' · ' + queue.length + ' pendente(s)' : ''}`
+  const p = $('#sync'); p.hidden = !user;
+  const n = queue.length ? ` · ${queue.length} pendente(s)` : '';
+  p.textContent = !navigator.onLine ? 'Offline' + n : syncing ? 'Sincronizando…'
     : queue.length ? `${queue.length} pendente(s)` : 'Sincronizado';
 }
-
-// Aplica localmente o que veio do servidor (outros dispositivos).
-function merge(remote) {
-  for (const r of remote) {
-    const i = notes.findIndex(n => n.id === r.id);
-    if (r.excluida) {
-      if (i >= 0) {
-        if (cur && cur.id === r.id) cur = null;
-        notes.splice(i, 1);
-      }
-      continue;
-    }
-    const n = fromServer(r);
-    if (i < 0) notes.push(n);
-    else if (n.updated > notes[i].updated) Object.assign(notes[i], n);
-  }
-  LS.set('poggio.notes', notes);
-  if (!$('#home').hidden) renderHome();
-}
-
+const pronta = m => ({ id: m.id, title: m.title, body: m.body, created: m.created, updated: m.updated, etiquetaId: m.etiquetaId });
 async function sync() {
   badge();
-  // roda também com a fila vazia, para baixar as mudanças de outros dispositivos
   if (!user || !navigator.onLine || syncing) return;
-  syncing = true;
+  syncing = true; badge();
   const ops = [...queue];
   try {
-    const res = await api.push(ops);
-    queue = queue.filter(q => !ops.includes(q)); LS.set('poggio.queue', queue);
-    if (res) { merge(res.notas); LS.set('poggio.lastSync', res.sincronizadoEm); }
-  } catch (e) {
-    if (e.auth) {                       // token expirado/inválido: pede novo login
-      logout(); syncing = false; show('login'); return;
+    const r = await api.sync(ops);
+    queue = queue.filter(q => !ops.includes(q));
+    for (const m of r.mudancas) {
+      if (cur && !$('#editor').hidden && m.id === cur.id) continue; // não mexe na nota aberta
+      const i = notes.findIndex(n => n.id === m.id);
+      if (m.deleted) { if (i > -1 && notes[i].updated <= m.updated) notes.splice(i, 1); }
+      else if (i < 0) notes.push(pronta(m));
+      else if (m.updated > notes[i].updated) Object.assign(notes[i], pronta(m));
     }
-    /* outros erros: mantém na fila e tenta de novo depois */
+    since = r.servidor;
+    tags = await api.tags.list().catch(() => tags);
+    persist();
+    if (!$('#home').hidden) renderHome();
+  } catch (e) {
+    if (e.status === 401) { syncing = false; return logout(true); } // sessão expirada
+    // sem rede ou erro do servidor: a fila continua e tentamos de novo depois
   }
   syncing = false; badge();
 }
 addEventListener('online', sync); addEventListener('offline', badge);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
 setInterval(sync, 30000);
 
 /* ---------- Início ---------- */
