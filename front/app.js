@@ -19,10 +19,11 @@ const persist = () => {
 };
 
 /* ---------- API ---------- */
+const API_URL = 'https://poggio-back.vercel.app/api'; // domínio do backend
 async function http(method, url, body) {
   let r;
   try {
-    r = await fetch('/api' + url, {
+    r = await fetch(API_URL + url, {
       method,
       headers: { 'Content-Type': 'application/json', ...(user ? { Authorization: 'Bearer ' + user.token } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body)
