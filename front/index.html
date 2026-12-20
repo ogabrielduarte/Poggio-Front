@@ -22,6 +22,7 @@
     <button id="theme" class="icon" aria-label="Alternar tema claro/escuro">◐</button>
     <button id="account" class="btn ghost"></button>
   </header>
+  <nav id="filters" class="filters" aria-label="Filtrar por etiqueta" hidden></nav>
   <main>
     <div id="grid" class="grid"></div>
     <div id="empty" class="empty" hidden>
@@ -38,7 +39,7 @@
     <h1>Entrar no Poggio</h1>
     <p class="muted">Acesse suas anotações em qualquer dispositivo.</p>
     <label>E-mail<input name="email" type="email" required autocomplete="email"></label>
-    <label>Senha<input name="password" type="password" required minlength="6" autocomplete="current-password"></label>
+    <label>Senha<input name="senha" type="password" required minlength="6" autocomplete="current-password"></label>
     <p class="error" role="alert"></p>
     <button class="btn" type="submit">Entrar</button>
     <p class="muted">Não tem conta? <a href="#" data-go="signup">Criar conta</a></p>
@@ -51,9 +52,9 @@
   <form class="card" data-kind="signup">
     <h1>Criar conta</h1>
     <p class="muted">Suas anotações ficam salvas e sincronizadas.</p>
-    <label>Nome<input name="name" required autocomplete="name"></label>
+    <label>Nome<input name="nome" required autocomplete="name"></label>
     <label>E-mail<input name="email" type="email" required autocomplete="email"></label>
-    <label>Senha<input name="password" type="password" required minlength="6" autocomplete="new-password"></label>
+    <label>Senha<input name="senha" type="password" required minlength="6" autocomplete="new-password"></label>
     <p class="error" role="alert"></p>
     <button class="btn" type="submit">Criar conta</button>
     <p class="muted">Já tem conta? <a href="#" data-go="login">Entrar</a></p>
@@ -67,6 +68,7 @@
     <button id="back" class="icon" aria-label="Voltar e salvar">←</button>
     <span id="saved" class="muted"></span>
     <span class="spacer"></span>
+    <select id="tagsel" aria-label="Etiqueta" hidden></select>
     <button id="del" class="btn ghost">Excluir</button>
   </header>
   <div class="tools" role="toolbar" aria-label="Formatação">
@@ -83,6 +85,25 @@
     <input id="title" placeholder="Título" aria-label="Título">
     <div id="body" contenteditable="true" data-ph="Escreva sua anotação..." aria-label="Texto da anotação"></div>
   </div>
+</section>
+
+<!-- TELA 5: etiquetas -->
+<section id="tags" class="screen" hidden>
+  <header class="bar">
+    <button id="tagsback" class="icon" aria-label="Voltar">←</button><strong>Etiquetas</strong>
+  </header>
+  <main>
+    <div class="card" style="margin:auto">
+      <form id="tagform" class="row">
+        <input type="color" name="cor" value="#8d8e94" aria-label="Cor da etiqueta">
+        <input class="nm" name="nome" placeholder="Nova etiqueta" maxlength="40" required aria-label="Nome da etiqueta">
+        <button class="btn" type="submit">Adicionar</button>
+      </form>
+      <p id="tagerr" class="error" role="alert"></p>
+      <div id="taglist" style="display:grid;gap:.5rem"></div>
+      <p id="tagempty" class="muted">Nenhuma etiqueta ainda.</p>
+    </div>
+  </main>
 </section>
 
 <script src="app.js"></script>
